@@ -2,6 +2,7 @@ import requests
 import random
 import os
 import time
+import math
 from config import API_KEY, OUTPUT_DIR, ROUTES_DIR
 from gpx_export import export_to_gpx
 
@@ -56,6 +57,28 @@ def calculate_distance(point1, point2):
     return ((lat2 - lat1) ** 2 + (lon2 - lon1) ** 2) ** 0.5
 
 
+def calculate_bearing(from_point, to_point):
+    from_lat, from_lon = from_point[1], from_point[0]
+    to_lat, to_lon = to_point[1], to_point[0]
+
+    dlon = to_lon - from_lon
+    dlat = to_lat - from_lat
+
+    bearing = math.degrees(math.atan2(dlon, dlat))
+    bearing = (bearing + 360) % 360
+    return bearing
+
+
+def is_in_direction(from_point, to_point, candidate_point, angle_tolerance=45):
+    target_bearing = calculate_bearing(from_point, to_point)
+    candidate_bearing = calculate_bearing(from_point, candidate_point)
+
+    diff = abs(target_bearing - candidate_bearing)
+    diff = min(diff, 360 - diff)
+
+    return diff <= angle_tolerance
+
+
 def random_walk():
     current_location = ORIGIN
     final_destination = DESTINATION
@@ -68,39 +91,37 @@ def random_walk():
 
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        current_point = (float(current_location.split(",")[0]), float(current_location.split(",")[1]))
         print(f"[迭代 {iteration}] 当前位置: {current_location}")
 
-        dist_to_dest = calculate_distance(
-            (float(current_location.split(",")[1]), float(current_location.split(",")[0])),
-            destination_point
-        )
+        dist_to_dest = calculate_distance(current_point, destination_point)
         if dist_to_dest < 0.002:
-            print(f"距离目的地不到200米，认为已到达")
+            print(f"  距离目的地不到200米，认为已到达")
             break
 
         nearby_data = search_nearby_intersections(current_location, SEARCH_RADIUS)
         if nearby_data.get("status") != "1":
-            print(f"周边搜索失败: {nearby_data.get('info', '未知错误')}")
+            print(f"  周边搜索失败: {nearby_data.get('info', '未知错误')}")
             break
 
         pois = nearby_data.get("pois", [])
         if not pois:
-            print(f"500米内没有找到路口，尝试扩大搜索范围")
+            print(f"  500米内没有找到路口，尝试扩大搜索范围")
             nearby_data = search_nearby_intersections(current_location, SEARCH_RADIUS * 2)
             pois = nearby_data.get("pois", [])
             if not pois:
-                print(f"1000米内也没有路口了")
+                print(f"  1000米内也没有路口了")
                 break
 
-        intersections = []
+        unvisited = []
         for poi in pois:
             poi_id = poi.get("id", "")
             location_str = poi.get("location", "")
-            if location_str and poi_id:
+            if location_str and poi_id and poi_id not in visited_intersections:
                 lon, lat = location_str.split(",")
                 point = (float(lon), float(lat))
                 distance = int(poi.get("distance", "0"))
-                intersections.append({
+                unvisited.append({
                     "id": poi_id,
                     "name": poi.get("name", "未知路口"),
                     "location": location_str,
@@ -108,13 +129,10 @@ def random_walk():
                     "distance": distance
                 })
 
-        unvisited = [i for i in intersections if i["id"] not in visited_intersections]
-
         if not unvisited:
             print(f"  周围路口都已走过，扩大搜索范围")
             nearby_data = search_nearby_intersections(current_location, SEARCH_RADIUS * 3)
             pois = nearby_data.get("pois", [])
-            unvisited = []
             for poi in pois:
                 poi_id = poi.get("id", "")
                 location_str = poi.get("location", "")
@@ -133,9 +151,24 @@ def random_walk():
                 print(f"  找不到未走过的路口了")
                 break
 
-        selected = random.choice(unvisited)
+        forward_candidates = [
+            i for i in unvisited
+            if is_in_direction(current_point, destination_point, i["point"], angle_tolerance=60)
+        ]
+
+        if not forward_candidates:
+            print(f"  没有满足方位条件的路口，使用全部未走过的路口")
+            forward_candidates = unvisited
+
+        target_bearing = calculate_bearing(current_point, destination_point)
+        selected = random.choice(forward_candidates)
         visited_intersections.add(selected["id"])
 
+        candidate_bearing = calculate_bearing(current_point, selected["point"])
+        bearing_diff = abs(target_bearing - candidate_bearing)
+        bearing_diff = min(bearing_diff, 360 - bearing_diff)
+
+        print(f"  目标方位: {target_bearing:.1f}°, 选中方位: {candidate_bearing:.1f}°, 偏差: {bearing_diff:.1f}°")
         print(f"  已走过路口数: {len(visited_intersections)}")
         print(f"  随机选择路口: {selected['name']}")
         print(f"  路口坐标: {selected['location']}, 距离: {selected['distance']}米")
